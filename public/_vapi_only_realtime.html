@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bluebird • Robin (Vapi)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, sans-serif; margin: 2rem; }
+    button { font-size: 1rem; padding: .7rem 1rem; margin-right: .5rem; cursor: pointer; }
+    #log { white-space: pre-wrap; margin-top: 1rem; font-family: ui-monospace, Menlo, monospace; }
+    .live { color: #0a7; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Bluebird • Robin (Vapi)</h1>
+  <p>Click Start, allow mic, then talk to Robin. Use Stop to end.</p>
+  <button id="start">Start</button>
+  <button id="stop" disabled>Stop</button>
+  <span id="status"></span>
+  <pre id="log"></pre>
+
+  <script>
+    // ---------- Basic UI ----------
+    const startBtn = document.getElementById("start");
+    const stopBtn  = document.getElementById("stop");
+    const statusEl = document.getElementById("status");
+    const logEl    = document.getElementById("log");
+
+    function log(...a){ console.log(...a); logEl.textContent += a.join(" ") + "\n"; }
+    function setUIRunning(isRunning) {
+      startBtn.disabled = isRunning;
+      stopBtn.disabled  = !isRunning;
+      statusEl.innerHTML = isRunning ? ' • <span class="live">connected (audio live)</span>' : '';
+    }
+
+    // ---------- Vapi wiring ----------
+    let vapi = null;
+
+    async function loadVapiConfig() {
+      const r = await fetch("/vapi/web-call");
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || "Failed to load Vapi config");
+      return j; // { ok, assistant, publicKey }
+    }
+
+    startBtn.addEventListener("click", async () => {
+      try {
+        setUIRunning(true);
+        log("Starting Vapi web call…");
+
+        // Load keys + assistant config from server
+        const { assistant, publicKey } = await loadVapiConfig();
+
+        // Ensure SDK is available (UMD script tag is included at bottom of page)
+        if (!window.VapiWeb?.run) {
+          throw new Error("Vapi Web SDK is not available (VapiWeb.run missing).");
+        }
+
+        // Start the Vapi call
+        vapi = window.VapiWeb.run({
+          apiKey: publicKey,
+          assistant, // server returns the fully-formed Assistant config
+          config: {
+            // optional SDK UI config – keeping minimal
+          }
+        });
+
+        // Event hooks
+        vapi.on?.("call-start", () => log("[vapi] call-start"));
+        vapi.on?.("call-end",   () => { log("[vapi] call-end"); setUIRunning(false); });
+        vapi.on?.("message",    (m) => {
+          // transcript messages: { role: "assistant" | "user", transcript: "..." }
+          if (m?.type === "transcript") log(`${m.role}: ${m.transcript}`);
+        });
+
+        log("Vapi web call started.");
+      } catch (e) {
+        log("❌ Error:", e?.message || e);
+        setUIRunning(false);
+      }
+    });
+
+    stopBtn.addEventListener("click", () => {
+      try { vapi?.end?.(); } catch {}
+      setUIRunning(false);
+      log("Stopped by user.");
+    });
+  </script>
+
+  <!-- Vapi Web SDK (UMD) -->
+  <script src="https://unpkg.com/@vapi-ai/web/dist/vapi-web.umd.js"></script>
+</body>
+</html>

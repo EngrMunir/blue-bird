@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bluebird Realtime (WebRTC)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, sans-serif; margin: 2rem; }
+    button { font-size: 1rem; padding: .7rem 1rem; margin-right: .5rem; }
+    #log { white-space: pre-wrap; margin-top: 1rem; font-family: ui-monospace, Menlo, monospace; }
+    .live { color: #0a7; font-weight: 600; }
+    .warn { color: #a70; font-weight: 600; }
+        #twilio-start-btn {
+      background-color: rgb(73, 73, 73);
+      color: white;
+      font-weight: bold;
+      border: none;
+      box-shadow: 0 4px rgb(100, 100, 100);
+      transition: all 0.15s ease-in-out;
+    }
+    #twilio-start-btn:hover:not(:disabled) {
+      background-color: rgb(94, 94, 94);
+      box-shadow: 0 2px rgb(90, 90, 90);
+      transform: translateY(2px);
+    }
+    #twilio-start-btn:disabled { background-color: #555; box-shadow: none; cursor: not-allowed; }
+
+    .twilio-call-group { margin-top: 1rem; display: flex; gap: .5rem; align-items: center; }
+    .twilio-call-group input[type="text"]{ padding: .6rem .8rem; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem; width: 240px; }
+    #twilio-call-btn { background-color: #0b74de; color: white; border: none; border-radius: 8px; padding: .6rem .9rem; cursor: pointer; }
+    #twilio-call-btn:disabled { background: #6faeea; cursor: not-allowed; }
+
+  </style>
+</head>
+<body>
+  <h1>Bluebird • Realtime Voice</h1>
+  <p>Click Start, allow mic, then talk to Robin. Use Stop to end the session.</p>
+  <button id="start">Start</button>
+  <button id="startVapiBtn">Start Vapi Web Call</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="refresh">Refresh Session</button>
+  <span id="status"></span>
+  <div id="log"></div>
+
+   <!-- Twilio outbound -->
+  <div class="twilio-call-group" style="margin-top: 1rem;">
+    <label for="twilio-phone" style="font-size: .95rem; margin-right: .25rem;">Call number:</label>
+    <input id="twilio-phone" type="text" placeholder="+15551234567 or 15551234567" />
+    <button id="twilio-call-btn">Twilio Call</button>
+    <span id="twilio-call-msg" style="font-size:.9rem; margin-left:.5rem;"></span>
+  </div>
+
+
+<script type="module">
+/* =========================
+   Basic UI & logger
+========================= */
+const startBtn = document.getElementById("start");
+const stopBtn = document.getElementById("stop");
+const refreshBtn = document.getElementById("refresh");
+const statusEl = document.getElementById("status");
+const logEl = document.getElementById("log");
+
+function log(...a){ console.log(...a); logEl.textContent += a.join(" ") + "\n"; }
+function setUIRunning(isRunning) {
+  startBtn.disabled = isRunning;
+  stopBtn.disabled = !isRunning;
+  statusEl.innerHTML = isRunning ? ' • <span class="live">connected (audio live)</span>' : '';
+}
+
+/* =========================
+   Config knobs (client-side VAD helpers)
+========================= */
+const REPLY_DELAY_MS = 250;     // small natural pause before assistant speaks
+// const MIN_BARGE_MS   = 750;     // ignore speech_started earlier than this after output starts
+
+const MIN_BARGE_MS = 1200;
+const MIN_UTTER_MS   = 600;     // ignore very short utterances (< this duration)
+
+/* =========================
+   Session state
+========================= */
+let pc = null;                 // RTCPeerConnection
+let dc = null;                 // DataChannel
+let micStream = null;          // MediaStream from getUserMedia
+let remoteAudio = null;        // <audio> element
+let stopped = false;           // stop flag
+let cancelWatchers = [];       // retry timers cancel list
+
+// Barge-in and greeting gating
+let greetingInFlight = false;
+let assistantSpeaking = false;
+let lastOutputStart = 0;
+let awaitingResponse = false;
+
+// Lightweight “golden record” slots
+const slots = { name: null, email: null, phone: null };
+let lastUserText = "";
+
+/* =========================
+   Token fetch
+========================= */
+async function getToken() {
+  const r = await fetch("/realtime/token?channel=web", { method: "GET" });
+  const txt = await r.text();
+  log("TOKEN RAW:", txt);
+  if (!r.ok) throw new Error("Failed to fetch token: " + txt);
+  return JSON.parse(txt);
+}
+
+/* =========================
+   Utilities: extractors & prompts
+========================= */
+function extractEmail(text) {
+  const m = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  return m ? m[0] : "";
+}
+function extractPhone(text) {
+  const cleaned = text.replace(/[^\d+]/g, "");
+  const m = cleaned.match(/(\+?\d[\d\s-]{7,}\d)/);
+  return m ? m[0] : "";
+}
+// very naive name heuristic
+function maybeExtractName(text) {
+  const low = text.toLowerCase();
+  const idx = low.indexOf("name is ");
+  if (idx >= 0) {
+    const tail = text.slice(idx + 8).trim();
+    const m = tail.match(/([A-Z][a-z]+)(\s+[A-Z][a-z]+)?/);
+    if (m) return m[0].trim();
+  }
+  const m2 = text.match(/\b(I[' ]?m|I am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/);
+  if (m2) return (m2[2] || "").trim();
+  return "";
+}
+
+function missingFieldsList() {
+  const need = [];
+  if (!slots.name) need.push("name");
+  if (!slots.email) need.push("email");
+  if (!slots.phone) need.push("phone");
+  return need;
+}
+
+function nextTurnInstructions() {
+  const missing = missingFieldsList();
+  if (missing.length === 3) {
+    return "Please ask for the caller’s name first. Keep it to one short sentence. English only.";
+  }
+  if (missing.includes("name")) {
+    return "Ask for the caller’s name, one short sentence, then wait. English only.";
+  }
+  if (missing.includes("email")) {
+    return "Ask for their email address, one short sentence, then wait. English only.";
+  }
+  if (missing.includes("phone")) {
+    return "Ask for their phone number, one short sentence, then wait. English only.";
+  }
+  return "Acknowledge briefly and ask one short, relevant follow-up. One sentence, English only.";
+}
+
+function sendToOAI(type, payload = {}) {
+  if (!dc || dc.readyState !== "open") return;
+  dc.send(JSON.stringify({ type, ...payload }));
+}
+
+/* =========================
+   Start/Stop lifecycle
+========================= */
+function stopSession(reason = "Stopped by user") {
+  if (stopped) return;
+  stopped = true;
+  log("🛑 Stopping session:", reason);
+
+  cancelWatchers.forEach(fn => { try { fn(); } catch {} });
+  cancelWatchers = [];
+
+  try { if (dc && dc.readyState === "open") dc.close(); } catch {}
+  dc = null;
+
+  try { if (pc) pc.getSenders().forEach(s => s.track?.stop()); } catch {}
+  try { if (pc) pc.getReceivers().forEach(r => r.track?.stop()); } catch {}
+  try { pc?.close(); } catch {}
+  pc = null;
+
+  try { micStream?.getTracks().forEach(t => t.stop()); } catch {}
+  micStream = null;
+
+  if (remoteAudio) {
+    try { remoteAudio.pause(); } catch {}
+    try { remoteAudio.srcObject = null; } catch {}
+    remoteAudio = null;
+  }
+
+  setUIRunning(false);
+}
+
+async function startSession() {
+  try { stopSession("Restarting"); } catch {}
+  stopped = false;
+  setUIRunning(true);
+  statusEl.textContent = " requesting mic…";
+
+  // 1) Mic
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+  // 2) Peer connection
+  pc = new RTCPeerConnection();
+
+  // Data channel (control/events)
+  dc = pc.createDataChannel("oai-events");
+
+  // --- Event handlers (OpenAI → us)
+  dc.onmessage = (e) => {
+    if (stopped) return;
+    let evt = null;
+    try { evt = JSON.parse(e.data); } catch { log("OAI MSG:", e.data); return; }
+    log("OAI EVT:", JSON.stringify(evt));
+
+    // A) Track when output audio starts/ends to implement barge-in timing
+    if (evt.type === "output_audio_buffer.started") {
+      assistantSpeaking = true;
+      lastOutputStart = performance.now();
+    }
+    if (evt.type === "output_audio_buffer.stopped") {
+      assistantSpeaking = false;
+    }
+
+    // B) When assistant response completes, free the “awaiting” flag and greeting lock
+    if (evt.type === "response.done" || evt.type === "response.completed") {
+      awaitingResponse = false;
+      if (greetingInFlight) {
+        greetingInFlight = false;
+        log("✅ Greeting completed — enabling barge-in.");
+      }
+    }
+
+    // C) Capture user transcription → update slots
+    if (evt.type === "conversation.item.input_audio_transcription.completed") {
+      const text = (evt.transcript || "").trim();
+      if (text) {
+        lastUserText = text;
+        if (!slots.email) { const e = extractEmail(text); if (e) slots.email = e; }
+        if (!slots.phone) { const p = extractPhone(text); if (p) slots.phone = p; }
+        if (!slots.name)  { const n = maybeExtractName(text); if (n) slots.name = n; }
+      }
+    }
+
+    // D) Voice turn control (barge-in)
+    if (evt.type === "input_audio_buffer.speech_started") {
+      if (greetingInFlight) {
+        log("🔒 Ignoring speech_started — greeting in progress.");
+      } else {
+        const since = performance.now() - lastOutputStart;
+        if (assistantSpeaking && since < MIN_BARGE_MS) {
+          log(`⏱️ Ignoring speech_started — only ${Math.round(since)}ms since assistant started.`);
+        } else {
+          sendToOAI("response.cancel");
+          awaitingResponse = false;
+        }
+      }
+    }
+
+    if (evt.type === "input_audio_buffer.speech_stopped") {
+      if (greetingInFlight) {
+        log("🔒 Ignoring speech_stopped — greeting in progress.");
+        return;
+      }
+      if (awaitingResponse) return;
+
+      const dur =
+        typeof evt.audio_end_ms === "number" && typeof evt.audio_start_ms === "number"
+          ? evt.audio_end_ms - evt.audio_start_ms
+          : 999;
+      if (dur < MIN_UTTER_MS) {
+        log(`🤫 Ignored short utterance (<${MIN_UTTER_MS}ms)`);
+        return;
+      }
+
+      awaitingResponse = true;
+      setTimeout(() => {
+        sendToOAI("response.create", {
+          response: {
+            modalities: ["audio", "text"],
+            voice: "verse",
+            instructions: nextTurnInstructions(),
+            max_output_tokens: 550
+          }
+        });
+      }, REPLY_DELAY_MS);
+    }
+
+    // E) Optional: show assistant transcript in the on-page log
+    if (evt.type === "response.audio_transcript.done") {
+      const text = (evt.transcript || "").trim();
+      if (text) log("[assistant]", text);
+    }
+
+    // F) Transient server errors → gentle retry
+    if (evt.type === "error") {
+      const err = evt.error || {};
+      if (err.type === "server_error") {
+        const t = setTimeout(() => {
+          if (!stopped) {
+            sendToOAI("response.create", {
+              response: {
+                modalities: ["audio", "text"],
+                voice: "verse",
+                instructions: nextTurnInstructions() +
+                              "\nSpeak in complete sentences. Keep replies VERY short (max 1–2 sentences). Avoid pausing mid-sentence. Finish your thought quickly.",
+                max_output_tokens: 550
+              }
+            });
+          }
+        }, 400 + Math.random() * 500);
+        cancelWatchers.push(() => clearTimeout(t));
+      }
+    }
+  };
+
+  dc.onopen = () => {
+    if (stopped) return;
+    log("datachannel open");
+
+    // Force the exact greeting once — then wait.
+    greetingInFlight = true;
+    sendToOAI("response.create", {
+      response: {
+        modalities: ["audio", "text"],
+        voice: "verse",
+        instructions: 'Speak exactly: "Hi, this is Robin at Bluebird.ai. How can I help you today?"',
+        max_output_tokens: 550
+      }
+    });
+  };
+
+  dc.onclose = () => { if (!stopped) log("datachannel closed"); };
+
+  // Ask to receive audio; send mic upstream
+  try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch {}
+  micStream.getAudioTracks().forEach(t => pc.addTrack(t, micStream));
+
+  // Playback for model audio
+  remoteAudio = new Audio();
+  remoteAudio.autoplay = true;
+  remoteAudio.playsInline = true;
+
+  pc.ontrack = (e) => {
+    if (stopped) return;
+    log("ontrack: received remote audio track");
+    remoteAudio.srcObject = e.streams[0];
+    remoteAudio.play().catch(err => log("audio play() blocked:", err.message));
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    log("ice:", pc.iceConnectionState);
+    if (["failed","disconnected","closed"].includes(pc.iceConnectionState)) {
+      stopSession("ICE state " + pc.iceConnectionState);
+    }
+  };
+
+  // 3) Local SDP → set
+  const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+  await pc.setLocalDescription(offer);
+  log("localDescription set. length:", offer.sdp.length);
+
+  // 4) Ephemeral token
+  const session = await getToken();
+  const EPHEMERAL_KEY = session?.client_secret?.value;
+  const MODEL = session?.model || session?.selected_model;
+  if (!EPHEMERAL_KEY) throw new Error("No ephemeral key in token response");
+  if (!MODEL) throw new Error("No model in token response");
+  log("Using model:", MODEL);
+  document.title = `Bluebird Realtime • ${MODEL}`;
+
+  // 5) Send offer to OpenAI Realtime
+  const resp = await fetch(
+    `https://api.openai.com/v1/realtime?model=${encodeURIComponent(MODEL)}`,
+    {
+      method: "POST",
+      body: offer.sdp,
+      headers: {
+        "Authorization": `Bearer ${EPHEMERAL_KEY}`,
+        "Content-Type": "application/sdp",
+        "OpenAI-Beta": "realtime=v1"
+      }
+    }
+  );
+
+  const answerSDP = await resp.text();
+  log("answer status:", resp.status, "len:", answerSDP.length);
+  if (!resp.ok) throw new Error("Realtime SDP error: " + answerSDP);
+  await pc.setRemoteDescription({ type: "answer", sdp: answerSDP });
+
+  log("✅ WebRTC established. Speak when ready.");
+  setUIRunning(true);
+}
+
+/* =========================
+   Wire up buttons
+========================= */
+startBtn.onclick = () => startSession().catch(e => {
+  log("❌ Error:", e.message || e);
+  stopSession("startup error");
+});
+stopBtn.onclick = () => stopSession("user stop");
+refreshBtn.onclick = () => location.reload();
+
+/* Twilio call button wiring preserved  --------------------------------------------------------*/
+document.getElementById("twilio-call-btn").onclick = async () => {
+  const v = (document.getElementById("twilio-phone").value || "").trim();
+  if (!v) {
+    document.getElementById("twilio-call-msg").textContent = "Enter a phone number first.";
+    return;
+  }
+  
+  doTwilioCall(v);
+};
+
+/* Twilio logic (kept) */
+let twilioDevice = null, twilioConnection = null;
+async function startTwilioWebSession() {
+    const res = await fetch("/twilio/token");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Failed to fetch Twilio Access Token.");
+    const token = data.token;
+    const twimlAppUrl = data.twimlAppUrl || "";
+    if (typeof Twilio === 'undefined' || typeof Twilio.Device === 'undefined') {
+        throw new Error("Twilio.js SDK not loaded.");
+    }
+    if (twilioDevice) twilioDevice.destroy();
+    twilioDevice = new Twilio.Device(token, {
+        codecPreferences: ['opus', 'pcmu'],
+        enableIce: true,
+        fakeLocalDTMF: true,
+        defaultGroup: twimlAppUrl
+    });
+    twilioDevice.on('ready', (device) => {
+        log("✅ Twilio Device is ready. Identity: " + device.identity);
+        // twilioConnection = device.connect();
+        log("Calling AI assistant...");
+    });
+    twilioDevice.on('connect', () => { log("🎉 Twilio Connection established!"); setUIRunning(true); });
+    twilioDevice.on('disconnect', () => { log("🛑 Twilio Connection disconnected."); stopSession("Twilio disconnected"); });
+    twilioDevice.on('error', (error) => { log(`❌ Twilio Error: ${error.message} (Code: ${error.code})`); stopSession("Twilio error"); });
+    twilioDevice.on('incoming', (connection) => { connection.reject(); });
+    // twilioDevice.audio.incoming(false);
+    log("Twilio Device initializing.");
+}
+// ----------------------------------------------------------------------------
+async function doTwilioCall(phone) {
+  log("doTwilioCall() start", { phone });
+  const twilioCallBtn = document.getElementById("twilio-call-btn");
+  const twilioCallMsg = document.getElementById("twilio-call-msg");
+  twilioCallBtn.disabled = true;
+  twilioCallMsg.textContent = "Calling…";
+
+
+  try {
+    const res = await fetch("/twilio/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phoneNumber: phone })
+    });
+
+    log("/twilio/call api response", { status: res.status, statusText: res.statusText });
+    let j;
+
+
+    try { 
+      j = await res.json();
+    } catch (jsonErr) { const txt = await res.text(); log("Response was not JSON. Text:", txt); j = { raw: txt }; }
+
+    if (!res.ok) { 
+      log("❌ Twilio call failed:", j); 
+    twilioCallMsg.textContent = `Error: ${j.error || j.details || j.message || j.raw || 'failed'}`;
+     return; 
+    }
+    
+    twilioCallMsg.textContent = `Call started (SID: ${j.callSid || j.sid || j.CallSid || 'unknown'})`;
+
+  } 
+  
+  catch (err) {
+    console.error("doTwilioCall exception:", err);
+    log("❌ Twilio call exception:", { message: err.message, stack: err.stack });
+    twilioCallMsg.textContent = `Exception: ${err.message || err}`;
+  } 
+  
+  finally {
+
+    setTimeout(() => { document.getElementById("twilio-call-btn").disabled = false; }, 1000);
+    
+    log("doTwilioCall() finished");
+  }
+  // ----------------------------------------------------------------------------------------------------------
+}
+
+
+</script>
+<!-- ============================= -->
+<!-- Vapi web call (non-breaking)  -->
+<!-- ============================= -->
+<div id="vapi-demo" style="margin-top:24px; padding:12px; border:1px solid #eee; border-radius:12px;">
+  <h3 style="margin:0 0 8px 0;">Bluebird (Vapi) — Web Call</h3>
+  <p style="margin:0 0 12px 0;">Starts a Vapi-powered conversation with the same Assistant your phone line will use.</p>
+  
+  <button id="vapi-start" style="padding:8px 12px; border-radius:8px; cursor:pointer;">
+    Start Vapi Web Call
+  </button>
+  <button id="vapi-stop" style="padding:8px 12px; border-radius:8px; margin-left:8px; cursor:pointer;" disabled>
+    Stop
+  </button>
+  <pre id="vapi-log" style="margin-top:12px; max-height:160px; overflow:auto; padding:8px;"></pre>
+</div>
+
+<script>
+  (function () {
+    let vapiInstance = null;
+
+    function vapiLog(line) {
+      const el = document.getElementById("vapi-log");
+      if (!el) return;
+      el.textContent += line + "\n";
+      el.scrollTop = el.scrollHeight;
+      console.log("[vapi-web]", line);
+    }
+
+    async function loadVapiKeys() {
+  const res = await fetch("/vapi/web-call");
+  const j = await res.json();
+
+  const assistant = j.assistantId;
+  const publicKey = j.transport?.publicKey;
+
+  if (!assistant || !publicKey) {
+    throw new Error("Failed to load Vapi keys from backend");
+  }
+
+  return { assistant, publicKey };
+}
+
+
+    async function ensureVapiScript() {
+      if (window.vapiSDK?.run) return;
+      await new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "https://cdn.jsdelivr.net/gh/VapiAI/html-script-tag@latest/dist/assets/index.js";
+        s.defer = true; s.async = true;
+        s.onload = resolve; s.onerror = () => reject(new Error("Vapi script load failed"));
+        document.head.appendChild(s);
+      });
+    }
+
+    // vapi-start button-2
+
+document.getElementById("vapi-start")?.addEventListener("click", async () => {
+    
+  try {
+    // Make sure the OpenAI WebRTC session is not holding the mic
+    try { window.stopSession?.("switching to Vapi"); } catch {}
+    document.getElementById("start")?.setAttribute("disabled", "true");
+    document.getElementById("vapi-start")?.setAttribute("disabled", "true");
+     document.getElementById("startVapiBtn")?.setAttribute("disabled", "true");
+    document.getElementById("vapi-stop")?.removeAttribute("disabled");
+
+    const { assistant, publicKey } = await loadVapiKeys();
+    console.log('assistant:',assistant,'public key:', publicKey);
+
+    await ensureVapiScript();
+
+        // Start the Vapi web call
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        document.body.appendChild(audioEl);
+
+        vapiInstance = window.vapiSDK.run({
+          apiKey: publicKey,
+          assistant: assistant,
+          config: {
+            // optional UI config — keep minimal for now
+             outputAudioElement: audioEl
+          }
+        });
+
+        // Basic event hooks
+        vapiInstance.on?.("call-start", () => vapiLog("Call started"));
+        // vapiInstance.on?.("call-end", () => vapiLog("Call ended"));
+        vapiInstance.on?.("call-end", () => {
+          vapiLog("Call ended by user or remote");
+          try { vapiInstance?.end(); } catch {} 
+           location.reload();
+            document.getElementById("start")?.removeAttribute("disabled");
+  document.getElementById("vapi-start")?.setAttribute("disabled", "true");
+      });
+
+        vapiInstance.on?.("message", (m) => {
+          if (m?.type === "transcript") vapiLog(`${m.role}: ${m.transcript}`);
+        });
+
+        vapiLog("Vapi web call started.");
+      } catch (e) {
+        vapiLog("Error: " + (e?.message || e));
+      }
+    });
+
+    // startVapiBtn btn-1
+  document.getElementById("startVapiBtn")?.addEventListener("click", async () => {
+
+  try {
+    // Make sure the OpenAI WebRTC session is not holding the mic
+    try { window.stopSession?.("switching to Vapi"); } catch {}
+    document.getElementById("start")?.setAttribute("disabled", "true");
+    document.getElementById("vapi-start")?.setAttribute("disabled", "true");
+    document.getElementById("startVapiBtn")?.setAttribute("disabled", "true");
+     document.getElementById("vapi-stop")?.removeAttribute("disabled");
+
+    const { assistant, publicKey } = await loadVapiKeys();
+    console.log('assistant:',assistant,'public key:', publicKey);
+
+    await ensureVapiScript();
+
+        // Start the Vapi web call
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        document.body.appendChild(audioEl);
+
+        vapiInstance = window.vapiSDK.run({
+          apiKey: publicKey,
+          assistant: assistant,
+          config: {
+            // optional UI config — keep minimal for now
+             outputAudioElement: audioEl
+          }
+        });
+
+        // Basic event hooks
+        vapiInstance.on?.("call-start", () => vapiLog("Call started"));
+        vapiInstance.on?.("call-end", () => vapiLog("Call ended"));
+        vapiInstance.on?.("message", (m) => {
+          if (m?.type === "transcript") vapiLog(`${m.role}: ${m.transcript}`);
+        });
+
+        vapiLog("Vapi web call started.");
+      } catch (e) {
+        vapiLog("Error: " + (e?.message || e));
+      }
+    });
+
+document.getElementById("vapi-stop")?.addEventListener("click", () => {
+  try {
+     vapiInstance?.end?.(); 
+     vapiInstance = null;
+    } 
+    catch {}
+    location.reload();
+  document.getElementById("start")?.removeAttribute("disabled");
+  document.getElementById("vapi-start")?.setAttribute("disabled", "true");
+
+});
+  })();
+</script>
+<!-- >>Vapi Web SDK -->
+<!--<script src="https://unpkg.com/@vapi-ai/web/dist/vapi-web.umd.js"></script> -->
+
+</body>
+</html>
